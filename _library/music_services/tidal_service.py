@@ -3,7 +3,7 @@ from pathlib import Path
 
 import tidalapi as td
 
-from _library.errors import SearchError
+from _library.errors import SearchError, ArtistUnavailableError
 from .base import MusicService, ArtistResult, Track
 
 
@@ -73,7 +73,8 @@ class TidalService(MusicService):
         for attempt in range(max_retries):
             try:
                 return action()
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, td.exceptions.ObjectNotFound):
+                # ObjectNotFound is a definite answer ("this id doesn't exist"), so retrying can't help.
                 raise
             except Exception as e:
                 self.error_logger(f"Tidal {description} error I want to be able to handle:", True)
@@ -84,16 +85,26 @@ class TidalService(MusicService):
                     raise
 
     def get_artist_top_tracks(self, artist_id):
-        tracks = self._retry("get artist top tracks", lambda: self.session.artist(artist_id).get_top_tracks(limit=50))
+        try:
+            tracks = self._retry("get artist top tracks",
+                                 lambda: self.session.artist(artist_id).get_top_tracks(limit=50))
+        except td.exceptions.ObjectNotFound as e:
+            raise ArtistUnavailableError(artist_id) from e
         time.sleep(self.sleep_time)
         return [self._to_track(track) for track in tracks]
 
     def get_artist_all_tracks(self, artist_id):
-        albums = self._retry("get artist albums", lambda: self.session.artist(artist_id).get_albums(limit=50))
+        try:
+            albums = self._retry("get artist albums", lambda: self.session.artist(artist_id).get_albums(limit=50))
+        except td.exceptions.ObjectNotFound as e:
+            raise ArtistUnavailableError(artist_id) from e
         time.sleep(self.sleep_time)
         tracks = []
         for album in albums:
-            tracks.extend(self._retry("get album tracks", album.tracks))
+            try:
+                tracks.extend(self._retry("get album tracks", album.tracks))
+            except td.exceptions.ObjectNotFound:
+                continue  # one removed album shouldn't discard the artist's other albums
             time.sleep(self.sleep_time)
         return [self._to_track(track) for track in tracks]
 

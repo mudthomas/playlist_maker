@@ -1,3 +1,5 @@
+import os
+import shutil
 import yaml
 import json
 
@@ -34,8 +36,13 @@ def get_failed_artists(music_service=DEFAULT_MUSIC_SERVICE):
     return _read_service_nested_yaml('failed_artists.yaml').get(music_service, {})
 
 
-def get_no_song_artists(music_service=DEFAULT_MUSIC_SERVICE):
-    return _read_service_nested_yaml('no_song_artists.yaml').get(music_service, {})
+def get_skipped_genres():
+    """Returns the {genre: count} dict from the most recent farm_crowns/steal_crowns
+    run - see Playlist_Generator.make_logs, which writes it to log.yaml under the
+    'skipped genres' key every time do_exit_stuff runs. Unlike failed_artists.yaml/
+    no_song_artists.json, log.yaml isn't nested by music_service.
+    """
+    return read_yaml('log.yaml').get('skipped genres', {})
 
 
 def get_config():
@@ -48,6 +55,11 @@ def get_config():
             general.setdefault('genre_source', None)
             general.setdefault('music_service', DEFAULT_MUSIC_SERVICE)
             general.setdefault('own_scrobbles_cache_hours', 8)
+            # 0 = only save at the very end of a run (the original behavior); a
+            # positive N re-saves saved_artists.json/failed_artists.yaml/
+            # no_song_artists.json/artist_corrections.json every N failed artist
+            # searches, so a long run loses less progress if killed uncleanly.
+            general.setdefault('checkpoint_after_failures', 0)
             if 'sleep_time_Spotify' in general and 'sleep_time_music_service' not in general:
                 general['sleep_time_music_service'] = general.pop('sleep_time_Spotify')
             general.setdefault('sleep_time_music_service', 2)
@@ -97,21 +109,13 @@ def verify_config(settings):
 
 # YAML Setters
 def write_yaml(filename, dumpfile):
-    with open(filename, 'w') as yaml_file:
-        yaml.dump(dumpfile, yaml_file)
-    return True
+    return _atomic_write(filename, lambda file: yaml.dump(dumpfile, file))
 
 
 def save_failed_artists(failed_artists, music_service=DEFAULT_MUSIC_SERVICE):
     all_failed = _read_service_nested_yaml('failed_artists.yaml')
     all_failed[music_service] = failed_artists
     return write_yaml('failed_artists.yaml', all_failed)
-
-
-def save_no_song_artists(no_song_artists, music_service=DEFAULT_MUSIC_SERVICE):
-    all_no_song = _read_service_nested_yaml('no_song_artists.yaml')
-    all_no_song[music_service] = no_song_artists
-    return write_yaml('no_song_artists.yaml', all_no_song)
 
 
 def generate_settings():
@@ -121,14 +125,14 @@ def generate_settings():
                                      'genre_source': None,
                                      'music_service': DEFAULT_MUSIC_SERVICE,
                                      'own_scrobbles_cache_hours': 8,
+                                     'checkpoint_after_failures': 0,
                                      'popular': 1},
                 'farming_settings': {'active': 1,
                                      'crown_goal': 30,
                                      'genres': [],
                                      'last_run': 0,
                                      'max_songs_per_artist': 10,
-                                     'playlist_length': 100,
-                                     'starting_page': 1},
+                                     'playlist_length': 100},
                 'stealing_settings': {'active': 1,
                                       'crown_goal': 30,
                                       'genres': [],
@@ -152,7 +156,10 @@ def _read_json_or_none(filename):
 
 
 def _read_service_nested_json(filename):
-    """Same idea as _read_service_nested_yaml, but for the JSON artist cache."""
+    """Same idea as _read_service_nested_yaml, but for the JSON artist stores (saved_artists
+    and no_song_artists). While there's no JSON file yet, a .yaml file of the same name is
+    read instead, as both were stored before they moved to JSON.
+    """
     data = _read_json_or_none(filename)
     if data is None:
         try:
@@ -166,9 +173,27 @@ def _read_service_nested_json(filename):
     return data
 
 
+# The artist cache grows into several files once it gets big: saved_artists.json,
+# then saved_artists_2.json, saved_artists_3.json, ... Each file has the same
+# per-service layout, and an artist stays in whichever file it was first saved
+# to. New artists go into the newest file until it passes SAVED_ARTISTS_MAX_BYTES,
+# then a new file is started. Existing files are never split or rebalanced, so one
+# that is already over the limit simply stops receiving new artists.
+SAVED_ARTISTS_MAX_BYTES = 5_000_000
+
+
+def _saved_artists_filenames():
+    filenames = ['saved_artists.json']
+    while os.path.exists(f'saved_artists_{len(filenames) + 1}.json'):
+        filenames.append(f'saved_artists_{len(filenames) + 1}.json')
+    return filenames
+
+
 def get_saved_artists(music_service=DEFAULT_MUSIC_SERVICE):
-    all_saved = _read_service_nested_json('saved_artists.json')
-    return _migrate_saved_artists(all_saved.get(music_service, {}))
+    saved = {}
+    for filename in _saved_artists_filenames():
+        saved.update(_read_service_nested_json(filename).get(music_service, {}))
+    return _migrate_saved_artists(saved)
 
 
 def _migrate_saved_artists(saved_art):
@@ -187,14 +212,110 @@ def _migrate_saved_artists(saved_art):
 
 
 def save_artist_info(artist_info, music_service=DEFAULT_MUSIC_SERVICE):
-    all_saved = _read_service_nested_json('saved_artists.json')
-    all_saved[music_service] = artist_info
-    return write_json('saved_artists.json', all_saved)
+    filenames = _saved_artists_filenames()
+    shards = [_read_service_nested_json(filename) for filename in filenames]
+    original_shards = [json.dumps(shard) for shard in shards]
+
+    location = {name: i for i, shard in enumerate(shards) for name in shard.get(music_service, {})}
+    kept = [{} for _ in shards]
+    new_names = []
+    for name, info in artist_info.items():
+        if name in location:
+            kept[location[name]][name] = info
+        else:
+            new_names.append(name)
+    for shard, artists in zip(shards, kept):
+        if artists:
+            shard[music_service] = artists
+        else:
+            shard.pop(music_service, None)
+
+    sizes = [len(text) for text in original_shards]
+    for name in new_names:
+        entry_size = len(json.dumps({name: artist_info[name]}))
+        if sizes[-1] + entry_size > SAVED_ARTISTS_MAX_BYTES and sizes[-1] > 2:
+            shards.append({})
+            sizes.append(2)
+            filenames.append(f'saved_artists_{len(filenames) + 1}.json')
+            original_shards.append(None)
+        shards[-1].setdefault(music_service, {})[name] = artist_info[name]
+        sizes[-1] += entry_size
+
+    # Only files whose content actually changed are rewritten.
+    for filename, shard, original in zip(filenames, shards, original_shards):
+        if json.dumps(shard) != original:
+            write_json(filename, shard)
+    return True
+
+
+# Artists without matching songs
+# no_song_artists.json mirrors saved_artists.json: one dict per music service of
+# artist name -> artist record, each record having the same keys as a saved_artists
+# entry, so an artist's record can simply move between the two. saved_artists holds the
+# artists that have songs on the music service, this holds the ones found to have none;
+# farm_crowns/steal_crowns skip every artist listed here (see
+# Playlist_Generator._get_skip_artists). Unlike saved_artists it is never split into
+# several files - the list stays small. An old no_song_artists.yaml is still read (see
+# _read_service_nested_json) until the first save writes the JSON file.
+def get_no_song_artists(music_service=DEFAULT_MUSIC_SERVICE):
+    return _migrate_no_song_artists(_read_service_nested_json('no_song_artists.json').get(music_service, {}))
+
+
+def blank_no_song_artist(artist_name, plays_needed=None):
+    """A no-song record carrying no music-service data, with the same keys as a
+    saved_artists entry plus plays_needed (the plays needed when the artist was found to
+    have no songs). It is what a legacy entry becomes (see _migrate_no_song_artists) and
+    the stand-in for an artist that has no saved_artists entry to move over. uri is None
+    because the service id isn't known.
+    """
+    return {'full': [], 'popular': [], 'uri': None, 'genres_spotify': [], 'genres_lastfm': [],
+            'date': None, 'search_name': artist_name, 'actual_name': None,
+            'plays_needed': plays_needed}
+
+
+def _migrate_no_song_artists(no_song_art):
+    """Migrates entries saved before no-song artists were stored as artist records.
+
+    Older entries are just a number (the plays needed when the artist was found to have
+    no songs) and say nothing about the artist itself. Each becomes a blank record keeping
+    that number as plays_needed - see Playlist_Generator._move_cached_no_song_artists for
+    how its saved_artists entry, if it has one, is moved over. Records then get the same
+    genre-key migration as saved_artists entries.
+    """
+    for name, entry in no_song_art.items():
+        if isinstance(entry, dict):
+            entry.setdefault('plays_needed', None)
+        else:
+            no_song_art[name] = blank_no_song_artist(name, entry)
+    return _migrate_saved_artists(no_song_art)
+
+
+def save_no_song_artists(no_song_artists, music_service=DEFAULT_MUSIC_SERVICE):
+    all_no_song = _read_service_nested_json('no_song_artists.json')
+    all_no_song[music_service] = no_song_artists
+    return write_json('no_song_artists.json', all_no_song)
 
 
 def write_json(filename, dumpfile):
-    with open(filename, 'w') as json_file:
-        json.dump(dumpfile, json_file)
+    return _atomic_write(filename, lambda file: json.dump(dumpfile, file))
+
+
+def _atomic_write(filename, dump):
+    """Calls dump(file) on a temp file and swaps it over filename, so a crash or
+    kill mid-write can never leave a truncated (unparseable) file behind - the old
+    file stays intact.
+    """
+    temp_filename = filename + '.tmp'
+    try:
+        with open(temp_filename, 'w') as file:
+            dump(file)
+        os.replace(temp_filename, filename)
+    except BaseException:
+        try:
+            os.remove(temp_filename)
+        except OSError:
+            pass
+        raise
     return True
 
 
@@ -213,7 +334,66 @@ def get_own_scrobbles_cache():
 
 
 def save_own_scrobbles_cache(timestamp, data):
+    _backup_before_overwrite('own_scrobbles_cache.json')
     return write_json('own_scrobbles_cache.json', {'timestamp': timestamp, 'data': data})
+
+
+def get_own_scrobbles_fallback():
+    """Newest readable own-scrobbles snapshot (the cache file, else its backup),
+    regardless of age - for when a fresh fetch from last.fm fails. None if neither exists.
+    """
+    return _read_with_backup_fallback('own_scrobbles_cache.json')
+
+
+# Opponent scrobbles
+# The merged {artist: scrobbles} list of every opponent in opponent_list.txt,
+# reused between runs for general_settings's stealing 'reuse' days.
+def get_opponent_scrobbles_cache():
+    """Returns the saved opponent list, or None if it's missing or unreadable."""
+    return _read_json_or_none_if_unreadable('opponent_scrobbles.json')
+
+
+def save_opponent_scrobbles(data):
+    return write_json('opponent_scrobbles.json', data)
+
+
+def backup_opponent_scrobbles(data):
+    """Stores a freshly fetched opponent list as opponent_scrobbles.json.bkup, exactly
+    as fetched. Call it before any artists are culled from the list, so the backup
+    keeps everything last.fm returned; later culling/pruning never touches it.
+    """
+    return write_json('opponent_scrobbles.json.bkup', data)
+
+
+def get_opponent_scrobbles_fallback():
+    """Newest readable opponent list (the file, else its backup), regardless of
+    age - for when a fresh fetch from last.fm fails. None if neither exists.
+    """
+    return _read_with_backup_fallback('opponent_scrobbles.json')
+
+
+# Scrobble-list backups (<file>.bkup, already covered by .gitignore's *.bkup)
+# Own scrobbles: before a fresh fetch replaces the cache, the previous cache is kept.
+# Opponents: the fresh fetch itself is kept, unculled (see backup_opponent_scrobbles).
+def _read_json_or_none_if_unreadable(filename):
+    try:
+        return _read_json_or_none(filename)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+
+def _backup_before_overwrite(filename):
+    # Only back up a file that actually parses, so a corrupted file never replaces a good backup.
+    if _read_json_or_none_if_unreadable(filename) is not None:
+        shutil.copy2(filename, filename + '.bkup')
+
+
+def _read_with_backup_fallback(filename):
+    for candidate in (filename, filename + '.bkup'):
+        data = _read_json_or_none_if_unreadable(candidate)
+        if data:
+            return data
+    return None
 
 
 # Artist name corrections
@@ -229,6 +409,20 @@ def get_artist_corrections():
 
 def save_artist_corrections(corrections):
     return write_json('artist_corrections.json', corrections)
+
+
+# Artist genres
+# last.fm tags per artist name, filled in ahead of time by Playlist_Generator's
+# fetch_own_artist_genres/fetch_opponent_artist_genres and consulted by
+# get_relevant_artist_genres before it calls last.fm. Kept apart from saved_artists
+# because it needs no music-service entry (uri, tracks) to exist for the artist.
+# Pure last.fm data; '+ NO GENRE +' marks an artist last.fm has no tags for.
+def get_artist_genres():
+    return _read_json_or_none_if_unreadable('artist_genres.json') or {}
+
+
+def save_artist_genres(genres):
+    return write_json('artist_genres.json', genres)
 
 
 # Credentials

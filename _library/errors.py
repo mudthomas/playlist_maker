@@ -33,10 +33,31 @@ class SearchError(PlayListError):
         super().__init__(self.message)
 
 
+class ArtistUnavailableError(PlayListError):
+    def __init__(self, artist_id):
+        self.artist_id = artist_id
+        self.message = f"The music service no longer has an artist with id {self.artist_id}."
+        super().__init__(self.message)
+
+
+class GenreLookupError(PlayListError):
+    def __init__(self, artist):
+        self.artist = artist
+        self.message = f"last.fm genre lookup failed (not a 'no genres' result) for artist: {self.artist}."
+        super().__init__(self.message)
+
+
 class ArtistCorrectionError(PlayListError):
     def __init__(self, artist):
         self.artist = artist
         self.message = f"last.fm lookup failed while resolving/correcting scrobbles for artist: {self.artist}."
+        super().__init__(self.message)
+
+
+class ScrobbleFetchError(PlayListError):
+    def __init__(self, username):
+        self.username = username
+        self.message = f"Could not fetch the complete scrobble list for last.fm user: {self.username}."
         super().__init__(self.message)
 
 

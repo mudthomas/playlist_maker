@@ -12,9 +12,12 @@ log.yaml
 config.yaml
 error_log.txt
 saved_artists.json
+saved_artists_*.json
+artist_genres.json
 saved_artists.yaml
 failed_artists.yaml
 no_song_artists.yaml
+no_song_artists.json
 .vscode/
 
 # Byte-compiled / optimized / DLL files
