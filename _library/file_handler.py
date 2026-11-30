@@ -508,6 +508,6 @@ def _get_list_from_txt(filename):
 
 # TXT Setters
 def append_string_to_txt(filename, dump_string):
-    with open(filename, 'a') as f:
+    with open(filename, 'a', encoding='utf-8', errors='replace') as f:
         print(dump_string, file=f)
     return True

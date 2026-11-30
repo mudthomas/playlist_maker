@@ -1273,8 +1273,11 @@ class Playlist_Generator:
         return write_yaml('config.yaml', dumpfile)
 
     def add_to_error_log(self, error_string, printflag=False):
-        append_string_to_txt('error_log.txt',
-                             f"{time.strftime('%Y %m %d  %H:%M:%S', time.localtime())}\n{error_string}")
+        try:
+            append_string_to_txt('error_log.txt',
+                                 f"{time.strftime('%Y %m %d  %H:%M:%S', time.localtime())}\n{error_string}")
+        except OSError:
+            pass  # a log-file problem must never abort a run
         if printflag:
             print(error_string)
         return True
